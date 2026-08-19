@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
+from telethon.tl import types
 from telethon.tl.types import Channel, Chat, User
 
 from .config import (
@@ -43,6 +44,91 @@ def _get_sender_name(sender: User | Channel | Chat | None) -> str | None:
         name = " ".join(p for p in parts if p)
         return name or sender.username or str(sender.id)
     return getattr(sender, "title", None) or str(sender.id)
+
+
+def _rich_text_to_plain(text: object | None) -> str:
+    if text is None:
+        return ""
+    if isinstance(text, types.TextPlain):
+        return text.text
+    if isinstance(text, types.TextConcat):
+        return "".join(_rich_text_to_plain(item) for item in text.texts)
+
+    nested = getattr(text, "text", None)
+    if isinstance(nested, str):
+        return nested
+    return _rich_text_to_plain(nested)
+
+
+def _rich_message_to_plain(rich_message: object | None) -> str:
+    lines: list[str] = []
+    for block in getattr(rich_message, "blocks", None) or []:
+        if isinstance(block, types.PageBlockTable):
+            title = _rich_text_to_plain(block.title)
+            if title:
+                lines.append(title)
+            for row in block.rows:
+                cells = [_rich_text_to_plain(cell.text) for cell in row.cells]
+                lines.append(" | ".join(cells))
+            continue
+
+        text = _rich_text_to_plain(getattr(block, "text", None))
+        if text:
+            lines.append(text)
+    return "\n".join(lines)
+
+
+def _message_content(message: object) -> str:
+    return (
+        getattr(message, "text", None)
+        or getattr(message, "message", None)
+        or _rich_message_to_plain(getattr(message, "rich_message", None))
+    )
+
+
+def _message_to_row(
+    message: object | None,
+    *,
+    chat_id: int,
+    chat_name: str,
+    sender_cache: dict[int, str],
+) -> dict | None:
+    if message is None or isinstance(message, types.MessageEmpty):
+        return None
+
+    content = _message_content(message)
+    if (
+        not content
+        and getattr(message, "text", None) is None
+        and getattr(message, "message", None) is None
+    ):
+        return None
+
+    sender_id = getattr(message, "sender_id", None)
+    sender_name = None
+    if sender_id:
+        if sender_id in sender_cache:
+            sender_name = sender_cache[sender_id]
+        else:
+            cached = getattr(message, "_sender", None) or getattr(message, "sender", None)
+            if cached:
+                sender_name = _get_sender_name(cached)
+            if sender_name:
+                sender_cache[sender_id] = sender_name
+
+    ts = getattr(message, "date", None)
+    if ts and ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+
+    return dict(
+        chat_id=chat_id,
+        chat_name=chat_name,
+        msg_id=message.id,
+        sender_id=sender_id,
+        sender_name=sender_name,
+        content=content,
+        timestamp=ts or datetime.now(timezone.utc),
+    )
 
 
 _default_api_warned = False
@@ -186,38 +272,15 @@ async def fetch_history(
         BATCH_SIZE = 200
 
         async for msg in client.iter_messages(entity, limit=limit, min_id=min_id):
-            if msg.text is None and msg.message is None:
-                continue
-
-            # Extract sender name from Telethon's cached _sender (zero API calls)
-            sender_name = None
-            if msg.sender_id:
-                if msg.sender_id in sender_cache:
-                    sender_name = sender_cache[msg.sender_id]
-                else:
-                    # Telethon caches sender in msg._sender from the response
-                    cached = getattr(msg, "_sender", None) or getattr(msg, "sender", None)
-                    if cached:
-                        sender_name = _get_sender_name(cached)
-                    if sender_name:
-                        sender_cache[msg.sender_id] = sender_name
-
-            content = msg.text or msg.message or ""
-            ts = msg.date
-            if ts and ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-
-            batch.append(
-                dict(
-                    chat_id=chat_id,
-                    chat_name=chat_name,
-                    msg_id=msg.id,
-                    sender_id=msg.sender_id,
-                    sender_name=sender_name,
-                    content=content,
-                    timestamp=ts or datetime.now(timezone.utc),
-                )
+            row = _message_to_row(
+                msg,
+                chat_id=chat_id,
+                chat_name=chat_name,
+                sender_cache=sender_cache,
             )
+            if row is None:
+                continue
+            batch.append(row)
 
             if len(batch) >= BATCH_SIZE:
                 inserted_count += db.insert_batch(batch)
@@ -232,6 +295,43 @@ async def fetch_history(
         # Flush remaining
         if batch:
             inserted_count += db.insert_batch(batch)
+
+        if min_id > 0:
+            repair_claim = db.take_empty_message_repair_ids(chat_id)
+            if repair_claim:
+                try:
+                    repair_messages = await client.get_messages(
+                        entity, ids=repair_claim.message_ids
+                    )
+                    repair_rows = []
+                    for message in repair_messages:
+                        row = _message_to_row(
+                            message,
+                            chat_id=chat_id,
+                            chat_name=chat_name,
+                            sender_cache=sender_cache,
+                        )
+                        if row is not None and row["content"]:
+                            repair_rows.append(row)
+                    changed_count = db.insert_batch(repair_rows)
+                    db.finish_empty_message_repair(repair_claim, succeeded=True)
+                    log.debug(
+                        "Empty message repair for %s: candidates=%d valid=%d changed=%d",
+                        chat_name,
+                        len(repair_claim.message_ids),
+                        len(repair_rows),
+                        changed_count,
+                    )
+                except FloodWaitError as e:
+                    db.finish_empty_message_repair(repair_claim, succeeded=False)
+                    console.print(
+                        "[yellow]⚠ Telegram repair rate limit hit, "
+                        f"waiting {e.seconds}s...[/yellow]"
+                    )
+                    await asyncio.sleep(e.seconds + random.uniform(1, 3))
+                except Exception as e:
+                    db.finish_empty_message_repair(repair_claim, succeeded=False)
+                    log.warning("Empty message repair failed for %s: %s", chat_name, e)
 
         return inserted_count
     except FloodWaitError as e:
@@ -342,7 +442,7 @@ async def listen(
                 getattr(chat, "title", None) or getattr(chat, "first_name", None) or "Unknown"
             )
             sender_name = _get_sender_name(sender)
-            content = msg.text or msg.message or ""
+            content = _message_content(msg)
 
             ts = msg.date
             if ts and ts.tzinfo is None:

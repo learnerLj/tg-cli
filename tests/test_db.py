@@ -1,6 +1,25 @@
 """Tests for MessageDB — uses temp SQLite, no Telegram dependency."""
 
+import pytest
 from conftest import make_msg
+
+from tg_cli.db import MessageDB
+
+
+def take_empty_repair_ids(
+    db: MessageDB,
+    chat_id: int,
+    *,
+    limit: int = 100,
+    platform: str = "telegram",
+) -> list[int]:
+    assert hasattr(db, "take_empty_message_repair_ids"), "repair cursor API is missing"
+    claim = db.take_empty_message_repair_ids(chat_id, limit=limit, platform=platform)
+    if claim is None:
+        return []
+    assert db.finish_empty_message_repair(claim, succeeded=True)
+    return claim.message_ids
+
 
 # ─────────────────────── insert_message ───────────────────────
 
@@ -43,6 +62,84 @@ class TestInsertBatch:
         inserted = db.insert_batch(msgs)
         assert inserted == 4
         assert db.count() == 5
+
+    def test_batch_upgrades_empty_duplicate_content(self, db):
+        db.insert_message(**make_msg(msg_id=1, content=""))
+
+        changed = db.insert_batch([make_msg(msg_id=1, content="restored rich content")])
+
+        assert changed == 1
+        assert db.count() == 1
+        assert db.get_recent(hours=None, limit=1)[0]["content"] == "restored rich content"
+
+
+class TestEmptyMessageRepairCursor:
+    def test_active_short_page_is_not_claimed_by_second_connection(self, tmp_path):
+        db_path = tmp_path / "active-claim.db"
+        with MessageDB(db_path) as seed:
+            seed.insert_batch([make_msg(msg_id=i, content="") for i in range(1, 21)])
+
+        with MessageDB(db_path) as first, MessageDB(db_path) as second:
+            first_claim = first.take_empty_message_repair_ids(100)
+            overlapping_claim = second.take_empty_message_repair_ids(100)
+
+        assert first_claim is not None
+        assert first_claim.message_ids == list(range(20, 0, -1))
+        assert overlapping_claim is None
+
+    def test_pages_empty_ids_with_hard_limit_and_wraparound(self, db):
+        db.insert_batch([make_msg(msg_id=i, content="") for i in range(1, 131)])
+        db.insert_message(**make_msg(msg_id=200, content="already present"))
+
+        first = take_empty_repair_ids(db, 100)
+        second = take_empty_repair_ids(db, 100)
+        wrapped = take_empty_repair_ids(db, 100)
+
+        assert first == list(range(130, 30, -1))
+        assert second == list(range(30, 0, -1))
+        assert wrapped == first
+        assert 200 not in first + second
+
+    def test_isolates_cursor_by_platform_and_chat(self, db):
+        db.insert_batch(
+            [make_msg(chat_id=100, msg_id=i, content="") for i in range(1, 4)],
+            platform="telegram",
+        )
+        db.insert_batch(
+            [make_msg(chat_id=100, msg_id=i, content="") for i in range(10, 13)],
+            platform="discord",
+        )
+        db.insert_batch(
+            [make_msg(chat_id=200, msg_id=i, content="") for i in range(20, 23)],
+            platform="telegram",
+        )
+
+        assert take_empty_repair_ids(db, 100, limit=2) == [3, 2]
+        assert take_empty_repair_ids(db, 100, limit=2, platform="discord") == [12, 11]
+        assert take_empty_repair_ids(db, 200, limit=2) == [22, 21]
+        assert take_empty_repair_ids(db, 100, limit=2) == [1]
+
+    @pytest.mark.parametrize("limit", [0, 101])
+    def test_rejects_limits_outside_bounded_page(self, db, limit):
+        with pytest.raises(ValueError, match="1.*100"):
+            take_empty_repair_ids(db, 100, limit=limit)
+
+    def test_two_connections_claim_non_overlapping_pages(self, tmp_path):
+        db_path = tmp_path / "concurrent.db"
+        with MessageDB(db_path) as seed:
+            seed.insert_batch([make_msg(msg_id=i, content="") for i in range(1, 201)])
+
+        with MessageDB(db_path) as first, MessageDB(db_path) as second:
+            first_claim = first.take_empty_message_repair_ids(100)
+            assert first_claim is not None
+            assert second.take_empty_message_repair_ids(100) is None
+            assert first.finish_empty_message_repair(first_claim, succeeded=True)
+            second_claim = second.take_empty_message_repair_ids(100)
+
+        assert second_claim is not None
+        assert first_claim.message_ids == list(range(200, 100, -1))
+        assert second_claim.message_ids == list(range(100, 0, -1))
+        assert set(first_claim.message_ids).isdisjoint(second_claim.message_ids)
 
 
 # ─────────────────────── search ───────────────────────
