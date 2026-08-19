@@ -177,7 +177,7 @@ class MessageRepairClaim:
 
 ## 7 执行 Slice
 
-### [ ] S1 Fork authority 与删除范围收敛
+### [x] S1 Fork authority 与删除范围收敛
 
 - **结果**：仓库只指向 fork，不含发布入口、旧 Skill 或高频调度。
 - **依赖**：无。
@@ -187,7 +187,7 @@ class MessageRepairClaim:
 - **验收标准**：C-AUTH-01、C-AUTH-02。
 - **审查门槛**：最终集成 review 统一审查。
 
-### [ ] S2 CLI 与 transport 直接路径收敛
+### [x] S2 CLI 与 transport 直接路径收敛
 
 - **结果**：只有 `refresh`、`whoami` canonical 命令；Telethon 使用默认客户端信息。
 - **依赖**：S1。
@@ -197,7 +197,7 @@ class MessageRepairClaim:
 - **验收标准**：C-CLI-01、C-CLIENT-01。
 - **审查门槛**：最终集成 review 统一审查。
 
-### [ ] S3 Telegram-only SQLite 与安全迁移
+### [x] S3 Telegram-only SQLite 与安全迁移
 
 - **结果**：新旧数据库都由单一 Telegram schema 正常读取；repair lifecycle 保持并发与失败安全。
 - **依赖**：S2。
@@ -223,56 +223,56 @@ class MessageRepairClaim:
 
 - **Oracle**：对 `rg --files` 返回的现存 authority 文件运行 `rg -n 'jackwener|pypi|uv tool (install|upgrade) kabi-tg-cli'`；单独执行 `test ! -e SKILL.md`、`test ! -e .github/workflows/publish.yml` 和 examples 删除检查；检查项目 URL、版本和安装命令。
 - **通过条件**：没有旧安装/发布 authority；`jackwener` 只允许出现在 `pyproject.toml` 原作者署名、CHANGELOG 历史或 README 明确 attribution/upstream 说明中。
-- **完成证据**：待执行。
+- **完成证据**：2026-08-19，authority `rg` 只剩原作者署名、历史和明确 upstream attribution；版本为 `0.6.0+learnerlj.1`，安装命令只指向 `learnerLj/tg-cli@main`。
 - **覆盖边界**：不修改 OpenCLI 内置 catalog。
 
 ### C-AUTH-02 删除范围准确
 
 - **Oracle**：`git diff --name-status "$FULL_BASE_SHA"` 与 `rg --files`。
 - **通过条件**：只删除第 3 节列出的文件；Telegram 数据、session、旧源码目录未删除。
-- **完成证据**：待执行。
+- **完成证据**：2026-08-19，`git diff --name-status 432a4c5` 只删除声明的五个文件；真实数据库、session 和旧源码目录仍存在。
 - **覆盖边界**：不证明外部备份系统状态。
 
 ### C-CLI-01 公共命令只保留 canonical 入口
 
 - **Oracle**：聚焦 Click tests；`tg --help`；`tg sync-all` 与 `tg status` unknown-command 测试；检查 `SCHEMA.md` 不再声明已删除命令。
 - **通过条件**：`refresh`、`whoami` 可用；两条重复命令不可用；其它命令列表不回归。
-- **完成证据**：待执行。
+- **完成证据**：2026-08-19，`uv run tg --help` 只列 canonical 命令；`status`、`sync-all` 均返回 Click exit 2；聚焦测试通过。
 - **覆盖边界**：删除命令是有意 breaking change。
 
 ### C-CLIENT-01 Telethon 使用 canonical defaults
 
 - **Oracle**：fake `TelegramClient` 构造测试。
 - **通过条件**：只传 session、api_id、api_hash；不传设备、系统、app 和语言 override。
-- **完成证据**：待执行。
+- **完成证据**：2026-08-19，constructor contract test 确认 `TelegramClient` 只收到 session、api_id、api_hash。
 - **覆盖边界**：不证明 Telegram 对默认 fingerprint 的风控结果。
 
 ### C-DB-01 旧数据无损迁移为 Telegram-only schema
 
 - **Oracle**：临时 SQLite migration tests，覆盖旧 messages、cursor-only、claim-only、cursor+claim、未知 schema、非空 raw、非 Telegram fail-closed、ID/sequence/index 保留、重复初始化和空正文升级。
 - **通过条件**：Telegram 行数、ID、canonical 字段、sequence 与 cursor 保持；旧 claim 丢弃；新 schema 无 `platform/raw_json`；不支持的旧状态导致事务回滚且旧表完整。
-- **完成证据**：待执行。
+- **完成证据**：2026-08-19，migration tests 覆盖新旧 schema、cursor/claim variants、未知列、非 Telegram、raw_json、ID/sequence/index 与 rollback；真实迁移前后 canonical SHA-256 均为 `06c8b5b4f81991e2877c8b7c4516fecac2bfeab312b333abfb7ada3abb75a5ca`。
 - **覆盖边界**：测试库不等于真实库；真实库另由 C-FINAL-01 验收。
 
 ### C-REPAIR-01 claim 并发与失败语义保持
 
 - **Oracle**：`tests/test_db.py::TestEmptyMessageRepairCursor` 与 client repair tests。
 - **通过条件**：活跃 claim 不重复领取；成功推进；FloodWait/transport failure 重领同页；新消息计数不受 repair 影响。
-- **完成证据**：待执行。
+- **完成证据**：2026-08-19，双连接 claim、成功推进、FloodWait、transport failure 与真实 SQLite abort-trigger 回归测试通过。
 - **覆盖边界**：不模拟跨主机共享 SQLite。
 
 ### C-REPAIR-02 lease 过期与 stale token 安全
 
 - **Oracle**：受控时钟的 lease expiry test 和 stale success/failure completion test。
 - **通过条件**：过期页可重领；旧 token 的 success/failure 均不能改变新 claim 或 cursor。
-- **完成证据**：待执行。
+- **完成证据**：2026-08-19，受控时钟 lease expiry 和 stale success/failure token 测试通过。
 - **覆盖边界**：不验证操作系统时钟大幅回拨。
 
 ### C-FINAL-01 本地与真实数据验收
 
 - **Oracle**：在任何新代码打开真实库前确认无 writer，使用 SQLite backup API 备份并对 source/backup 做 `integrity_check`；记录迁移前后全 canonical row SHA-256、计数、ID、sequence、索引和 cursor；运行 `uv run pytest`、Ruff、`git diff --check`、构建检查和 `tg recent --chat "bc monitor" ...`；联合检查 `type -a tg`、`uv tool list --show-paths`、可执行 symlink、`direct_url.json`、module path、版本、本地 clean SHA 与远端 main SHA。
 - **通过条件**：备份先于迁移且一致；所有检查退出 0；真实 canonical 摘要与结构状态符合迁移映射；BC Monitor 最新富文本正文非空；PATH 只有一个 `tg`，安装来源为 clean local clone，版本 `0.6.0+learnerlj.1`，本地与 fork main SHA 相同。
-- **完成证据**：待执行。
+- **完成证据**：2026-08-19，备份 `/Users/mike/Library/Application Support/tg-cli/messages.db.backup-20260819-234606` 先于迁移生成；source/backup `integrity_check=ok`，迁移前后 35,677 行、ID `1..36411`、sequence `37111` 与 canonical SHA 一致；`bc monitor` live refresh 后最新 msg `57457` 正文可读。安装 provenance 待 fork main push 后验收。
 - **覆盖边界**：live 验收只覆盖当前账号可访问聊天。
 
 ### C-FINAL-02 fork main 与 CI 验收

@@ -3,7 +3,7 @@
 ## Development Setup
 
 ```bash
-git clone git@github.com:jackwener/tg-cli.git
+git clone git@github.com:learnerLj/tg-cli.git
 cd tg-cli
 uv sync --extra dev
 ```
@@ -14,7 +14,6 @@ uv sync --extra dev
 uv run ruff check .
 uv run python -m pytest -q
 uv build
-uv run twine check dist/*
 ```
 
 ## Manual Smoke Test
@@ -32,5 +31,5 @@ tg search "test" --hours 24 --sync-first --yaml
 
 - Keep changes focused and small
 - Add or update tests for behavior changes
-- Update `README.md` and `SKILL.md` when command behavior changes
+- Update `README.md` and `SCHEMA.md` when public behavior changes
 - Avoid committing local session files, `.env`, or `data/`

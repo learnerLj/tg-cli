@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import secrets
@@ -17,54 +16,63 @@ from .config import get_db_path
 
 log = logging.getLogger(__name__)
 
-_CREATE_TABLE = """
-CREATE TABLE IF NOT EXISTS messages (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    platform      TEXT    NOT NULL DEFAULT 'telegram',
-    chat_id       INTEGER NOT NULL,
-    chat_name     TEXT,
-    msg_id        INTEGER NOT NULL,
-    sender_id     INTEGER,
-    sender_name   TEXT,
-    content       TEXT,
-    timestamp     TEXT    NOT NULL,
-    raw_json      TEXT,
-    UNIQUE(platform, chat_id, msg_id)
-);
-"""
+_OLD_MESSAGE_COLUMNS = (
+    "id",
+    "platform",
+    "chat_id",
+    "chat_name",
+    "msg_id",
+    "sender_id",
+    "sender_name",
+    "content",
+    "timestamp",
+    "raw_json",
+)
+_MESSAGE_COLUMNS = (
+    "id",
+    "chat_id",
+    "chat_name",
+    "msg_id",
+    "sender_id",
+    "sender_name",
+    "content",
+    "timestamp",
+)
+_OLD_CURSOR_COLUMNS = ("platform", "chat_id", "before_msg_id")
+_OLD_CLAIM_COLUMNS = ("platform", "chat_id", "token", "lease_until")
+_REPAIR_STATE_COLUMNS = ("chat_id", "before_msg_id", "claim_token", "lease_until")
 
-_CREATE_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, timestamp);
-CREATE INDEX IF NOT EXISTS idx_messages_content ON messages(content);
-CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_name);
-"""
-
-_CREATE_REPAIR_CURSOR_TABLE = """
-CREATE TABLE IF NOT EXISTS message_repair_cursors (
-    platform      TEXT    NOT NULL,
-    chat_id       INTEGER NOT NULL,
-    before_msg_id INTEGER,
-    PRIMARY KEY(platform, chat_id)
-);
-"""
-
-_CREATE_REPAIR_CLAIM_TABLE = """
-CREATE TABLE IF NOT EXISTS message_repair_claims (
-    platform    TEXT    NOT NULL,
+_CREATE_TABLE = """CREATE TABLE messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id     INTEGER NOT NULL,
-    token       TEXT    NOT NULL,
-    lease_until REAL    NOT NULL,
-    PRIMARY KEY(platform, chat_id)
-);
-"""
+    chat_name   TEXT,
+    msg_id      INTEGER NOT NULL,
+    sender_id   INTEGER,
+    sender_name TEXT,
+    content     TEXT,
+    timestamp   TEXT NOT NULL,
+    UNIQUE(chat_id, msg_id)
+)"""
+
+_CREATE_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, timestamp)",
+    "CREATE INDEX IF NOT EXISTS idx_messages_content ON messages(content)",
+    "CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_name)",
+)
+
+_CREATE_REPAIR_STATE_TABLE = """CREATE TABLE message_repair_state (
+    chat_id       INTEGER PRIMARY KEY,
+    before_msg_id INTEGER,
+    claim_token   TEXT,
+    lease_until   REAL
+)"""
 
 
 @dataclass(frozen=True)
 class MessageRepairClaim:
-    platform: str
     chat_id: int
     token: str
-    message_ids: list[int]
+    message_ids: tuple[int, ...]
 
 
 def _canonical_chat_id(chat_id: int) -> int:
@@ -92,10 +100,156 @@ class MessageDB:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.executescript(
-            _CREATE_TABLE + _CREATE_INDEX + _CREATE_REPAIR_CURSOR_TABLE + _CREATE_REPAIR_CLAIM_TABLE
+        try:
+            self._initialize_schema()
+            self.conn.execute("PRAGMA journal_mode=WAL")
+        except Exception:
+            self.conn.close()
+            raise
+
+    def _table_columns(self, table: str) -> tuple[str, ...]:
+        return tuple(row[1] for row in self.conn.execute(f"PRAGMA table_info({table})"))
+
+    def _tables(self) -> set[str]:
+        return {
+            row[0]
+            for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+
+    def _validate_old_repair_table(
+        self, table: str, expected_columns: tuple[str, ...]
+    ) -> None:
+        if self._table_columns(table) != expected_columns:
+            raise ValueError(f"Unsupported legacy {table} schema")
+        non_telegram = self.conn.execute(
+            f"SELECT 1 FROM {table} WHERE platform != 'telegram' LIMIT 1"
+        ).fetchone()
+        if non_telegram:
+            raise ValueError(f"Migration refusing non-Telegram rows in {table}")
+        duplicate = self.conn.execute(
+            f"""SELECT 1 FROM {table}
+                GROUP BY platform, chat_id HAVING COUNT(*) > 1 LIMIT 1"""
+        ).fetchone()
+        if duplicate:
+            raise ValueError(f"Migration refusing duplicate identities in {table}")
+
+    def _validate_repair_state(self) -> None:
+        if self._table_columns("message_repair_state") != _REPAIR_STATE_COLUMNS:
+            raise ValueError("Unsupported message_repair_state schema")
+        invalid = self.conn.execute(
+            """SELECT 1 FROM message_repair_state
+               WHERE (claim_token IS NULL) != (lease_until IS NULL) LIMIT 1"""
+        ).fetchone()
+        if invalid:
+            raise ValueError("Unsupported message_repair_state claim invariant")
+
+    def _create_current_schema(self) -> None:
+        self.conn.execute(_CREATE_TABLE)
+        for statement in _CREATE_INDEXES:
+            self.conn.execute(statement)
+        self.conn.execute(_CREATE_REPAIR_STATE_TABLE)
+
+    def _migrate_legacy_schema(self, tables: set[str]) -> None:
+        if "message_repair_state" in tables:
+            raise ValueError("Unsupported partially migrated repair schema")
+
+        for table, columns in (
+            ("message_repair_cursors", _OLD_CURSOR_COLUMNS),
+            ("message_repair_claims", _OLD_CLAIM_COLUMNS),
+        ):
+            if table in tables:
+                self._validate_old_repair_table(table, columns)
+
+        if self.conn.execute(
+            "SELECT 1 FROM messages WHERE platform != 'telegram' LIMIT 1"
+        ).fetchone():
+            raise ValueError("Migration refusing non-Telegram message rows")
+        if self.conn.execute(
+            "SELECT 1 FROM messages WHERE COALESCE(raw_json, '') != '' LIMIT 1"
+        ).fetchone():
+            raise ValueError("Migration refusing non-empty raw_json rows")
+
+        max_id = self.conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
+        sequence_row = self.conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'messages'"
+        ).fetchone()
+        sequence = sequence_row[0] if sequence_row else max_id
+        if sequence < max_id:
+            raise ValueError("Unsupported messages sqlite_sequence")
+
+        cursors = []
+        if "message_repair_cursors" in tables:
+            cursors = self.conn.execute(
+                "SELECT chat_id, before_msg_id FROM message_repair_cursors"
+            ).fetchall()
+
+        for index_name in (
+            "idx_messages_chat_ts",
+            "idx_messages_content",
+            "idx_messages_sender",
+        ):
+            self.conn.execute(f"DROP INDEX IF EXISTS {index_name}")
+        self.conn.execute("ALTER TABLE messages RENAME TO messages_legacy")
+        self.conn.execute(_CREATE_TABLE)
+        self.conn.execute(
+            """INSERT INTO messages
+               (id, chat_id, chat_name, msg_id, sender_id, sender_name, content, timestamp)
+               SELECT id, chat_id, chat_name, msg_id, sender_id, sender_name, content, timestamp
+               FROM messages_legacy"""
         )
+        self.conn.execute("DROP TABLE messages_legacy")
+        for statement in _CREATE_INDEXES:
+            self.conn.execute(statement)
+        self.conn.execute("DELETE FROM sqlite_sequence WHERE name = 'messages'")
+        self.conn.execute(
+            "INSERT INTO sqlite_sequence(name, seq) VALUES ('messages', ?)", (sequence,)
+        )
+
+        self.conn.execute(_CREATE_REPAIR_STATE_TABLE)
+        self.conn.executemany(
+            """INSERT INTO message_repair_state
+               (chat_id, before_msg_id, claim_token, lease_until)
+               VALUES (?, ?, NULL, NULL)""",
+            cursors,
+        )
+        for table in ("message_repair_cursors", "message_repair_claims"):
+            if table in tables:
+                self.conn.execute(f"DROP TABLE {table}")
+
+    def _initialize_schema(self) -> None:
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            tables = self._tables()
+            if "messages" not in tables:
+                repair_tables = {
+                    "message_repair_cursors",
+                    "message_repair_claims",
+                    "message_repair_state",
+                }
+                if repair_tables & tables:
+                    raise ValueError("Unsupported repair tables without messages")
+                self._create_current_schema()
+            else:
+                columns = self._table_columns("messages")
+                if columns == _OLD_MESSAGE_COLUMNS:
+                    self._migrate_legacy_schema(tables)
+                elif columns == _MESSAGE_COLUMNS:
+                    if {"message_repair_cursors", "message_repair_claims"} & tables:
+                        raise ValueError("Unsupported legacy repair tables with current messages")
+                    if "message_repair_state" in tables:
+                        self._validate_repair_state()
+                    else:
+                        self.conn.execute(_CREATE_REPAIR_STATE_TABLE)
+                    for statement in _CREATE_INDEXES:
+                        self.conn.execute(statement)
+                else:
+                    raise ValueError("Unsupported messages schema")
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def __enter__(self):
         return self
@@ -137,7 +291,6 @@ class MessageDB:
     def insert_message(
         self,
         *,
-        platform: str = "telegram",
         chat_id: int,
         chat_name: str | None,
         msg_id: int,
@@ -145,26 +298,22 @@ class MessageDB:
         sender_name: str | None,
         content: str | None,
         timestamp: datetime,
-        raw_json: dict[str, Any] | None = None,
     ) -> bool:
         """Insert a message, returns True if inserted (not duplicate)."""
         try:
             cursor = self.conn.execute(
                 """INSERT OR IGNORE INTO messages
                    (
-                       platform,
                        chat_id,
                        chat_name,
                        msg_id,
                        sender_id,
                        sender_name,
                        content,
-                       timestamp,
-                       raw_json
+                       timestamp
                    )
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    platform,
                     chat_id,
                     chat_name,
                     msg_id,
@@ -172,7 +321,6 @@ class MessageDB:
                     sender_name,
                     content,
                     timestamp.isoformat(),
-                    json.dumps(raw_json, ensure_ascii=False) if raw_json else None,
                 ),
             )
             self.conn.commit()
@@ -181,7 +329,7 @@ class MessageDB:
             log.debug("insert_message failed: %s", e)
             return False
 
-    def insert_batch(self, messages: list[dict], platform: str = "telegram") -> int:
+    def insert_batch(self, messages: list[dict]) -> int:
         """Batch insert messages in a single transaction.
 
         Returns the number of rows inserted or upgraded from empty to non-empty content.
@@ -190,7 +338,6 @@ class MessageDB:
             return 0
         rows = [
             (
-                platform,
                 m["chat_id"],
                 m.get("chat_name"),
                 m["msg_id"],
@@ -202,7 +349,6 @@ class MessageDB:
                     if isinstance(m["timestamp"], datetime)
                     else m["timestamp"]
                 ),
-                json.dumps(m["raw_json"], ensure_ascii=False) if m.get("raw_json") else None,
             )
             for m in messages
         ]
@@ -211,18 +357,16 @@ class MessageDB:
             self.conn.executemany(
                 """INSERT INTO messages
                    (
-                       platform,
                        chat_id,
                        chat_name,
                        msg_id,
                        sender_id,
                        sender_name,
                        content,
-                       timestamp,
-                       raw_json
+                       timestamp
                    )
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(platform, chat_id, msg_id) DO UPDATE SET
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(chat_id, msg_id) DO UPDATE SET
                        content = excluded.content
                    WHERE COALESCE(messages.content, '') = ''
                      AND COALESCE(excluded.content, '') != ''""",
@@ -230,9 +374,9 @@ class MessageDB:
             )
             self.conn.commit()
             return self.conn.total_changes - before
-        except sqlite3.Error as e:
-            log.warning("insert_batch failed: %s", e)
-            return 0
+        except sqlite3.Error:
+            self.conn.rollback()
+            raise
 
     def search(
         self,
@@ -378,11 +522,10 @@ class MessageDB:
         ).fetchone()
         return row[0] if row and row[0] is not None else None
 
-    def take_empty_message_repair_ids(
+    def claim_empty_message_repairs(
         self,
         chat_id: int,
         limit: int = 100,
-        platform: str = "telegram",
         lease_seconds: float = 300,
     ) -> MessageRepairClaim | None:
         """Claim the next descending page without advancing its repair cursor."""
@@ -394,32 +537,19 @@ class MessageDB:
         try:
             self.conn.execute("BEGIN IMMEDIATE")
             now = time.time()
-            active_claim = self.conn.execute(
-                """SELECT lease_until
-                   FROM message_repair_claims
-                   WHERE platform = ? AND chat_id = ?""",
-                (platform, chat_id),
+            state = self.conn.execute(
+                """SELECT before_msg_id, claim_token, lease_until
+                   FROM message_repair_state
+                   WHERE chat_id = ?""",
+                (chat_id,),
             ).fetchone()
-            if active_claim and active_claim[0] > now:
+            if state and state[1] is not None and state[2] > now:
                 self.conn.commit()
                 return None
 
-            if active_claim:
-                self.conn.execute(
-                    """DELETE FROM message_repair_claims
-                       WHERE platform = ? AND chat_id = ?""",
-                    (platform, chat_id),
-                )
+            before_msg_id = state[0] if state else None
 
-            cursor_row = self.conn.execute(
-                """SELECT before_msg_id
-                   FROM message_repair_cursors
-                   WHERE platform = ? AND chat_id = ?""",
-                (platform, chat_id),
-            ).fetchone()
-            before_msg_id = cursor_row[0] if cursor_row else None
-
-            params: list[Any] = [platform, chat_id]
+            params: list[Any] = [chat_id]
             before_clause = ""
             if before_msg_id is not None:
                 before_clause = " AND msg_id < ?"
@@ -428,8 +558,7 @@ class MessageDB:
             rows = self.conn.execute(
                 f"""SELECT msg_id
                     FROM messages
-                    WHERE platform = ?
-                      AND chat_id = ?
+                    WHERE chat_id = ?
                       AND COALESCE(content, '') = ''
                       {before_clause}
                     ORDER BY msg_id DESC
@@ -441,35 +570,34 @@ class MessageDB:
                 rows = self.conn.execute(
                     """SELECT msg_id
                        FROM messages
-                       WHERE platform = ?
-                         AND chat_id = ?
+                       WHERE chat_id = ?
                          AND COALESCE(content, '') = ''
                        ORDER BY msg_id DESC
                        LIMIT ?""",
-                    (platform, chat_id, limit),
+                    (chat_id, limit),
                 ).fetchall()
 
             ids = [row[0] for row in rows]
             if not ids:
                 self.conn.execute(
-                    """DELETE FROM message_repair_cursors
-                       WHERE platform = ? AND chat_id = ?""",
-                    (platform, chat_id),
+                    "DELETE FROM message_repair_state WHERE chat_id = ?",
+                    (chat_id,),
                 )
                 self.conn.commit()
                 return None
 
             token = secrets.token_hex(16)
             self.conn.execute(
-                """INSERT INTO message_repair_claims(platform, chat_id, token, lease_until)
+                """INSERT INTO message_repair_state
+                   (chat_id, before_msg_id, claim_token, lease_until)
                    VALUES (?, ?, ?, ?)
-                   ON CONFLICT(platform, chat_id) DO UPDATE SET
-                       token = excluded.token,
+                   ON CONFLICT(chat_id) DO UPDATE SET
+                       claim_token = excluded.claim_token,
                        lease_until = excluded.lease_until""",
-                (platform, chat_id, token, now + lease_seconds),
+                (chat_id, before_msg_id, token, now + lease_seconds),
             )
             self.conn.commit()
-            return MessageRepairClaim(platform, chat_id, token, ids)
+            return MessageRepairClaim(chat_id, token, tuple(ids))
         except sqlite3.Error as e:
             self.conn.rollback()
             log.warning("empty message repair claim failed: %s", e)
@@ -485,10 +613,10 @@ class MessageDB:
         try:
             self.conn.execute("BEGIN IMMEDIATE")
             active_claim = self.conn.execute(
-                """SELECT token
-                   FROM message_repair_claims
-                   WHERE platform = ? AND chat_id = ?""",
-                (claim.platform, claim.chat_id),
+                """SELECT claim_token
+                   FROM message_repair_state
+                   WHERE chat_id = ?""",
+                (claim.chat_id,),
             ).fetchone()
             if not active_claim or active_claim[0] != claim.token:
                 self.conn.commit()
@@ -496,17 +624,18 @@ class MessageDB:
 
             if succeeded:
                 self.conn.execute(
-                    """INSERT INTO message_repair_cursors(platform, chat_id, before_msg_id)
-                       VALUES (?, ?, ?)
-                       ON CONFLICT(platform, chat_id) DO UPDATE SET
-                           before_msg_id = excluded.before_msg_id""",
-                    (claim.platform, claim.chat_id, min(claim.message_ids)),
+                    """UPDATE message_repair_state
+                       SET before_msg_id = ?, claim_token = NULL, lease_until = NULL
+                       WHERE chat_id = ? AND claim_token = ?""",
+                    (min(claim.message_ids), claim.chat_id, claim.token),
                 )
-            self.conn.execute(
-                """DELETE FROM message_repair_claims
-                   WHERE platform = ? AND chat_id = ? AND token = ?""",
-                (claim.platform, claim.chat_id, claim.token),
-            )
+            else:
+                self.conn.execute(
+                    """UPDATE message_repair_state
+                       SET claim_token = NULL, lease_until = NULL
+                       WHERE chat_id = ? AND claim_token = ?""",
+                    (claim.chat_id, claim.token),
+                )
             self.conn.commit()
             return True
         except sqlite3.Error as e:

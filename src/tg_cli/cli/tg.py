@@ -140,49 +140,6 @@ def tg_sync(chat: str, limit: int, as_json: bool, as_yaml: bool):
     console.print(f"\n[green]\u2713[/green] Synced {count} new messages from {chat}")
 
 
-@tg_group.command("sync-all")
-@click.option("-n", "--limit", default=5000, help="Max messages per chat")
-@click.option(
-    "--delay",
-    default=1.0,
-    show_default=True,
-    help="Seconds between chat syncs (anti-ban). Set 0 to disable.",
-)
-@click.option(
-    "--max-chats",
-    default=None,
-    type=int,
-    help="Max number of chats to sync per run (default: all)",
-)
-@structured_output_options
-def tg_sync_all(limit: int, delay: float, max_chats: int | None, as_json: bool, as_yaml: bool):
-    """Sync all currently available Telegram dialogs with a single connection."""
-
-    async def _run():
-        on_chat_done = None
-        if not as_json and not as_yaml:
-            console.print("Syncing all available chats...")
-
-            def _on_chat_done(name: str, new_count: int, total: int):
-                if new_count > 0:
-                    console.print(f"  [green]✓[/green] {name}: +{new_count} (total: {total})")
-                else:
-                    console.print(f"  [dim]✓ {name}: no new messages[/dim]")
-
-            on_chat_done = _on_chat_done
-
-        return await sync_all_dialogs(
-            limit=limit, on_chat_done=on_chat_done, delay=delay, max_chats=max_chats
-        )
-
-    results = asyncio.run(_run())
-    total_new = sum(results.values())
-    payload = {"new_messages": total_new, "chats": len(results), "results": results}
-    if emit_structured(payload, as_json=as_json, as_yaml=as_yaml):
-        return
-    console.print(f"\n[green]✓[/green] Synced {total_new} new messages across {len(results)} chats")
-
-
 @tg_group.command("refresh")
 @click.option("-n", "--limit", default=5000, help="Max messages per chat")
 @click.option(
@@ -350,46 +307,6 @@ def tg_whoami(as_json: bool, as_yaml: bool):
         table.add_row("Phone", f"+{me.phone}")
 
     console.print(table)
-
-
-@tg_group.command("status")
-@structured_output_options
-def tg_status(as_json: bool, as_yaml: bool):
-    """Show Telegram authentication status."""
-
-    async def _run():
-        async with connect() as client:
-            me = await client.get_me()
-            return {
-                "authenticated": True,
-                "id": me.id,
-                "first_name": me.first_name or "",
-                "last_name": me.last_name or "",
-                "username": me.username or "",
-                "phone": me.phone or "",
-            }
-
-    fmt = default_structured_format(as_json=as_json, as_yaml=as_yaml)
-    try:
-        info = asyncio.run(_run())
-    except Exception as exc:
-        if fmt is not None:
-            click.echo(dump_structured(error_payload("auth_error", str(exc)), fmt=fmt))
-            raise SystemExit(1) from None
-        raise click.ClickException(str(exc)) from exc
-
-    user = {key: value for key, value in info.items() if key != "authenticated"}
-    if emit_structured(
-        success_payload({"authenticated": True, "user": user}),
-        as_json=as_json,
-        as_yaml=as_yaml,
-    ):
-        return
-
-    name = " ".join(part for part in [info["first_name"], info["last_name"]] if part).strip()
-    console.print(f"[green]✓[/green] Authenticated as [bold]{name or info['id']}[/bold]")
-    if info["username"]:
-        console.print(f"[dim]@{info['username']}[/dim]")
 
 
 @tg_group.command("send")

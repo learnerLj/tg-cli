@@ -13,6 +13,34 @@ from telethon.tl import types
 from tg_cli.client import fetch_history, sync_all
 
 
+@pytest.mark.asyncio
+async def test_connect_uses_telethon_client_defaults(monkeypatch):
+    import tg_cli.client as client_mod
+
+    constructed = []
+
+    class FakeTelegramClient:
+        def __init__(self, *args, **kwargs):
+            constructed.append((args, kwargs))
+
+        async def start(self):
+            return self
+
+        async def disconnect(self):
+            return None
+
+    monkeypatch.setattr(client_mod, "TelegramClient", FakeTelegramClient)
+    monkeypatch.setattr(client_mod, "get_session_path", lambda: "session-path")
+    monkeypatch.setattr(client_mod, "get_api_id", lambda: 12345)
+    monkeypatch.setattr(client_mod, "get_api_hash", lambda: "api-hash")
+    monkeypatch.setattr(client_mod, "is_default_api_id", lambda: False)
+
+    async with client_mod.connect() as client:
+        assert isinstance(client, FakeTelegramClient)
+
+    assert constructed == [(('session-path', 12345, 'api-hash'), {})]
+
+
 @dataclass
 class FakeEntity:
     id: int
@@ -370,6 +398,48 @@ async def test_repair_transport_error_retries_same_page_on_next_fetch(db, caplog
 
     expected_page = list(range(120, 20, -1))
     assert client.exact_calls == [expected_page, expected_page]
+
+
+@pytest.mark.asyncio
+async def test_repair_database_error_retries_same_page_on_next_fetch(db, caplog):
+    entity = FakeEntity(id=100, title="Test Group")
+    now = datetime.now(timezone.utc)
+    db.insert_batch(
+        [
+            dict(
+                chat_id=100,
+                chat_name="Test Group",
+                msg_id=msg_id,
+                sender_id=1,
+                sender_name="Alice",
+                content="",
+                timestamp=now,
+            )
+            for msg_id in range(1, 121)
+        ]
+    )
+    repaired_page = [
+        FakeMessage(id=msg_id, sender_id=1, text=f"repaired-{msg_id}", date=now)
+        for msg_id in range(120, 20, -1)
+    ]
+    client = FakeClient(
+        dialogs=[FakeDialog(entity=entity, name="Test Group")],
+        messages_by_chat={100: []},
+        exact_responses=[repaired_page, repaired_page],
+    )
+    db.conn.execute(
+        """CREATE TRIGGER fail_repair_write BEFORE UPDATE ON messages
+           BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END"""
+    )
+    db.conn.commit()
+    caplog.set_level(logging.WARNING, logger="tg_cli.client")
+
+    await fetch_history(client, entity, db=db, min_id=200, batch_delay=0)
+    await fetch_history(client, entity, db=db, min_id=200, batch_delay=0)
+
+    expected_page = list(range(120, 20, -1))
+    assert client.exact_calls == [expected_page, expected_page]
+    assert "repair failed" in caplog.text
 
 
 @pytest.mark.asyncio

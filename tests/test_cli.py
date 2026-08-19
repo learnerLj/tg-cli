@@ -260,33 +260,13 @@ class TestRefreshAndSyncFirst:
         assert data["updated_chats"] == ["ChatA"]
 
 
-class TestStatus:
-    def test_status_yaml(self, runner, monkeypatch):
-        import tg_cli.cli.tg as tg_mod
+class TestCanonicalCommands:
+    @pytest.mark.parametrize("command", ["status", "sync-all"])
+    def test_rejects_removed_duplicate_commands(self, runner, command):
+        result = runner.invoke(cli, [command])
 
-        class FakeMe:
-            id = 123
-            first_name = "Alice"
-            last_name = "Smith"
-            username = "alice"
-            phone = "123456"
-
-        class FakeClient:
-            async def get_me(self):
-                return FakeMe()
-
-        @asynccontextmanager
-        async def fake_connect():
-            yield FakeClient()
-
-        monkeypatch.setattr(tg_mod, "connect", fake_connect)
-        result = runner.invoke(cli, ["status", "--yaml"])
-        assert result.exit_code == 0
-        data = yaml.safe_load(result.output)
-        assert data["ok"] is True
-        assert data["schema_version"] == "1"
-        assert data["data"]["authenticated"] is True
-        assert data["data"]["user"]["username"] == "alice"
+        assert result.exit_code == 2
+        assert f"No such command '{command}'" in result.output
 
     def test_whoami_yaml(self, runner, monkeypatch):
         import tg_cli.cli.tg as tg_mod

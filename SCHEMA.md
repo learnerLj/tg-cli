@@ -25,5 +25,4 @@ error:
 - `--yaml` and `--json` both use this envelope
 - non-TTY stdout defaults to YAML
 - query commands usually return lists or dicts inside `data`
-- `status` returns `data.authenticated` plus `data.user`
 - `whoami` returns `data.user`

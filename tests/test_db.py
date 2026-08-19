@@ -1,9 +1,256 @@
 """Tests for MessageDB — uses temp SQLite, no Telegram dependency."""
 
+import sqlite3
+
 import pytest
 from conftest import make_msg
 
 from tg_cli.db import MessageDB
+
+
+def create_legacy_db(
+    path,
+    *,
+    cursor: bool = False,
+    claim: bool = False,
+    platform: str = "telegram",
+    raw_json: str | None = None,
+):
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            platform TEXT NOT NULL DEFAULT 'telegram',
+            chat_id INTEGER NOT NULL,
+            chat_name TEXT,
+            msg_id INTEGER NOT NULL,
+            sender_id INTEGER,
+            sender_name TEXT,
+            content TEXT,
+            timestamp TEXT NOT NULL,
+            raw_json TEXT,
+            UNIQUE(platform, chat_id, msg_id)
+        );
+        CREATE INDEX idx_messages_chat_ts ON messages(chat_id, timestamp);
+        CREATE INDEX idx_messages_content ON messages(content);
+        CREATE INDEX idx_messages_sender ON messages(sender_name);
+        """
+    )
+    conn.execute(
+        """INSERT INTO messages
+           (id, platform, chat_id, chat_name, msg_id, sender_id, sender_name, content,
+            timestamp, raw_json)
+           VALUES (5, ?, 100, 'BC Monitor', 10, 7, 'Bot', 'content',
+                   '2026-08-19T20:53:14+08:00', ?)""",
+        (platform, raw_json),
+    )
+    conn.execute("UPDATE sqlite_sequence SET seq = 42 WHERE name = 'messages'")
+    if cursor:
+        conn.executescript(
+            """
+            CREATE TABLE message_repair_cursors (
+                platform TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                before_msg_id INTEGER,
+                PRIMARY KEY(platform, chat_id)
+            );
+            INSERT INTO message_repair_cursors VALUES ('telegram', 100, 9);
+            """
+        )
+    if claim:
+        conn.executescript(
+            """
+            CREATE TABLE message_repair_claims (
+                platform TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                token TEXT NOT NULL,
+                lease_until REAL NOT NULL,
+                PRIMARY KEY(platform, chat_id)
+            );
+            INSERT INTO message_repair_claims VALUES ('telegram', 100, 'old-token', 9999999999);
+            """
+        )
+    conn.commit()
+    conn.close()
+
+
+class TestSchemaMigration:
+    def test_new_database_uses_telegram_only_schema_idempotently(self, tmp_path):
+        db_path = tmp_path / "new.db"
+
+        MessageDB(db_path).close()
+        MessageDB(db_path).close()
+
+        conn = sqlite3.connect(db_path)
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(messages)")]
+        repair_columns = [
+            row[1] for row in conn.execute("PRAGMA table_info(message_repair_state)")
+        ]
+        conn.close()
+        assert columns == [
+            "id",
+            "chat_id",
+            "chat_name",
+            "msg_id",
+            "sender_id",
+            "sender_name",
+            "content",
+            "timestamp",
+        ]
+        assert repair_columns == ["chat_id", "before_msg_id", "claim_token", "lease_until"]
+
+    @pytest.mark.parametrize(
+        ("has_cursor", "has_claim", "expected_state"),
+        [
+            (False, False, None),
+            (True, False, (100, 9, None, None)),
+            (False, True, None),
+            (True, True, (100, 9, None, None)),
+        ],
+    )
+    def test_migrates_legacy_schema_without_losing_messages(
+        self, tmp_path, has_cursor, has_claim, expected_state
+    ):
+        db_path = tmp_path / "legacy.db"
+        create_legacy_db(db_path, cursor=has_cursor, claim=has_claim)
+
+        MessageDB(db_path).close()
+
+        conn = sqlite3.connect(db_path)
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(messages)")]
+        row = conn.execute("SELECT * FROM messages").fetchone()
+        sequence = conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'messages'"
+        ).fetchone()[0]
+        indexes = {
+            item[1]
+            for item in conn.execute("PRAGMA index_list(messages)")
+            if item[1].startswith("idx_")
+        }
+        state = conn.execute("SELECT * FROM message_repair_state").fetchone()
+        tables = {
+            item[0] for item in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        conn.close()
+
+        assert "platform" not in columns
+        assert "raw_json" not in columns
+        assert row == (
+            5,
+            100,
+            "BC Monitor",
+            10,
+            7,
+            "Bot",
+            "content",
+            "2026-08-19T20:53:14+08:00",
+        )
+        assert sequence == 42
+        assert indexes == {
+            "idx_messages_chat_ts",
+            "idx_messages_content",
+            "idx_messages_sender",
+        }
+        assert state == expected_state
+        assert "message_repair_cursors" not in tables
+        assert "message_repair_claims" not in tables
+
+    @pytest.mark.parametrize("unsafe", ["unknown_schema", "non_telegram", "raw_json"])
+    def test_unsafe_legacy_database_fails_closed(self, tmp_path, unsafe):
+        db_path = tmp_path / f"{unsafe}.db"
+        create_legacy_db(
+            db_path,
+            platform="discord" if unsafe == "non_telegram" else "telegram",
+            raw_json='{"kept": true}' if unsafe == "raw_json" else None,
+        )
+        if unsafe == "unknown_schema":
+            conn = sqlite3.connect(db_path)
+            conn.execute("ALTER TABLE messages ADD COLUMN unexpected TEXT")
+            conn.commit()
+            conn.close()
+
+        with pytest.raises(ValueError, match="Unsupported|refusing"):
+            MessageDB(db_path)
+
+        conn = sqlite3.connect(db_path)
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(messages)")]
+        row = conn.execute("SELECT platform, raw_json FROM messages").fetchone()
+        conn.close()
+        assert "platform" in columns
+        assert row == (
+            "discord" if unsafe == "non_telegram" else "telegram",
+            '{"kept": true}' if unsafe == "raw_json" else None,
+        )
+
+    def test_empty_raw_json_is_treated_as_unused(self, tmp_path):
+        db_path = tmp_path / "empty-raw.db"
+        create_legacy_db(db_path, raw_json="")
+
+        MessageDB(db_path).close()
+
+        conn = sqlite3.connect(db_path)
+        assert conn.execute("SELECT content FROM messages").fetchone()[0] == "content"
+        conn.close()
+
+    @pytest.mark.parametrize("table", ["message_repair_cursors", "message_repair_claims"])
+    @pytest.mark.parametrize("unsafe", ["unknown_schema", "non_telegram"])
+    def test_unsafe_legacy_repair_table_fails_closed(self, tmp_path, table, unsafe):
+        db_path = tmp_path / f"{table}-{unsafe}.db"
+        create_legacy_db(
+            db_path,
+            cursor=table == "message_repair_cursors",
+            claim=table == "message_repair_claims",
+        )
+        conn = sqlite3.connect(db_path)
+        if unsafe == "unknown_schema":
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN unexpected TEXT")
+        else:
+            conn.execute(f"UPDATE {table} SET platform = 'discord'")
+        conn.commit()
+        conn.close()
+
+        with pytest.raises(ValueError, match="Unsupported|refusing"):
+            MessageDB(db_path)
+
+        conn = sqlite3.connect(db_path)
+        tables = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        conn.close()
+        assert "messages" in tables
+        assert table in tables
+
+    def test_current_repair_state_with_partial_claim_fails_closed(self, tmp_path):
+        db_path = tmp_path / "partial-claim.db"
+        with MessageDB(db_path) as db:
+            db.conn.execute(
+                """INSERT INTO message_repair_state
+                   (chat_id, before_msg_id, claim_token, lease_until)
+                   VALUES (100, NULL, 'token', NULL)"""
+            )
+            db.conn.commit()
+
+        with pytest.raises(ValueError, match="claim invariant"):
+            MessageDB(db_path)
+
+    def test_unsupported_schema_does_not_change_journal_mode(self, tmp_path):
+        db_path = tmp_path / "unsupported-journal.db"
+        create_legacy_db(db_path)
+        conn = sqlite3.connect(db_path)
+        conn.execute("ALTER TABLE messages ADD COLUMN unexpected TEXT")
+        before_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        conn.commit()
+        conn.close()
+
+        with pytest.raises(ValueError, match="Unsupported messages schema"):
+            MessageDB(db_path)
+
+        conn = sqlite3.connect(db_path)
+        after_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        conn.close()
+        assert before_mode == "delete"
+        assert after_mode == before_mode
 
 
 def take_empty_repair_ids(
@@ -11,14 +258,12 @@ def take_empty_repair_ids(
     chat_id: int,
     *,
     limit: int = 100,
-    platform: str = "telegram",
 ) -> list[int]:
-    assert hasattr(db, "take_empty_message_repair_ids"), "repair cursor API is missing"
-    claim = db.take_empty_message_repair_ids(chat_id, limit=limit, platform=platform)
+    claim = db.claim_empty_message_repairs(chat_id, limit=limit)
     if claim is None:
         return []
     assert db.finish_empty_message_repair(claim, succeeded=True)
-    return claim.message_ids
+    return list(claim.message_ids)
 
 
 # ─────────────────────── insert_message ───────────────────────
@@ -80,11 +325,11 @@ class TestEmptyMessageRepairCursor:
             seed.insert_batch([make_msg(msg_id=i, content="") for i in range(1, 21)])
 
         with MessageDB(db_path) as first, MessageDB(db_path) as second:
-            first_claim = first.take_empty_message_repair_ids(100)
-            overlapping_claim = second.take_empty_message_repair_ids(100)
+            first_claim = first.claim_empty_message_repairs(100)
+            overlapping_claim = second.claim_empty_message_repairs(100)
 
         assert first_claim is not None
-        assert first_claim.message_ids == list(range(20, 0, -1))
+        assert first_claim.message_ids == tuple(range(20, 0, -1))
         assert overlapping_claim is None
 
     def test_pages_empty_ids_with_hard_limit_and_wraparound(self, db):
@@ -100,22 +345,11 @@ class TestEmptyMessageRepairCursor:
         assert wrapped == first
         assert 200 not in first + second
 
-    def test_isolates_cursor_by_platform_and_chat(self, db):
-        db.insert_batch(
-            [make_msg(chat_id=100, msg_id=i, content="") for i in range(1, 4)],
-            platform="telegram",
-        )
-        db.insert_batch(
-            [make_msg(chat_id=100, msg_id=i, content="") for i in range(10, 13)],
-            platform="discord",
-        )
-        db.insert_batch(
-            [make_msg(chat_id=200, msg_id=i, content="") for i in range(20, 23)],
-            platform="telegram",
-        )
+    def test_isolates_cursor_by_chat(self, db):
+        db.insert_batch([make_msg(chat_id=100, msg_id=i, content="") for i in range(1, 4)])
+        db.insert_batch([make_msg(chat_id=200, msg_id=i, content="") for i in range(20, 23)])
 
         assert take_empty_repair_ids(db, 100, limit=2) == [3, 2]
-        assert take_empty_repair_ids(db, 100, limit=2, platform="discord") == [12, 11]
         assert take_empty_repair_ids(db, 200, limit=2) == [22, 21]
         assert take_empty_repair_ids(db, 100, limit=2) == [1]
 
@@ -130,16 +364,40 @@ class TestEmptyMessageRepairCursor:
             seed.insert_batch([make_msg(msg_id=i, content="") for i in range(1, 201)])
 
         with MessageDB(db_path) as first, MessageDB(db_path) as second:
-            first_claim = first.take_empty_message_repair_ids(100)
+            first_claim = first.claim_empty_message_repairs(100)
             assert first_claim is not None
-            assert second.take_empty_message_repair_ids(100) is None
+            assert second.claim_empty_message_repairs(100) is None
             assert first.finish_empty_message_repair(first_claim, succeeded=True)
-            second_claim = second.take_empty_message_repair_ids(100)
+            second_claim = second.claim_empty_message_repairs(100)
 
         assert second_claim is not None
-        assert first_claim.message_ids == list(range(200, 100, -1))
-        assert second_claim.message_ids == list(range(100, 0, -1))
+        assert first_claim.message_ids == tuple(range(200, 100, -1))
+        assert second_claim.message_ids == tuple(range(100, 0, -1))
         assert set(first_claim.message_ids).isdisjoint(second_claim.message_ids)
+
+    def test_expired_lease_can_be_reclaimed_and_stale_token_cannot_finish(
+        self, db, monkeypatch
+    ):
+        import tg_cli.db as db_mod
+
+        db.insert_batch([make_msg(msg_id=i, content="") for i in range(1, 4)])
+        monkeypatch.setattr(db_mod.time, "time", lambda: 100.0)
+        old_claim = db.claim_empty_message_repairs(100, lease_seconds=10)
+        assert old_claim is not None
+
+        monkeypatch.setattr(db_mod.time, "time", lambda: 111.0)
+        new_claim = db.claim_empty_message_repairs(100, lease_seconds=10)
+        assert new_claim is not None
+        assert new_claim.message_ids == old_claim.message_ids
+        assert new_claim.token != old_claim.token
+
+        assert not db.finish_empty_message_repair(old_claim, succeeded=True)
+        assert not db.finish_empty_message_repair(old_claim, succeeded=False)
+        state = db.conn.execute(
+            "SELECT before_msg_id, claim_token FROM message_repair_state WHERE chat_id = 100"
+        ).fetchone()
+        assert tuple(state) == (None, new_claim.token)
+        assert db.finish_empty_message_repair(new_claim, succeeded=True)
 
 
 # ─────────────────────── search ───────────────────────

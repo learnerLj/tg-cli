@@ -25,13 +25,6 @@ from .db import MessageDB
 
 log = logging.getLogger(__name__)
 
-# Telegram Desktop 5.x fingerprint — makes the session look like a real client
-_DEVICE_MODEL = "Desktop"
-_SYSTEM_VERSION = "macOS 15.3"
-_APP_VERSION = "5.12.1"
-_LANG_CODE = "en"
-_SYSTEM_LANG_CODE = "en-US"
-
 # Progressive sync: limit for first-time chat sync (no prior messages in DB)
 _FIRST_SYNC_LIMIT = 500
 
@@ -149,16 +142,7 @@ async def connect() -> AsyncGenerator[TelegramClient, None]:
             "  Get your own at https://my.telegram.org and set TG_API_ID / TG_API_HASH.[/yellow]"
         )
 
-    c = TelegramClient(
-        get_session_path(),
-        api_id,
-        api_hash,
-        device_model=_DEVICE_MODEL,
-        system_version=_SYSTEM_VERSION,
-        app_version=_APP_VERSION,
-        lang_code=_LANG_CODE,
-        system_lang_code=_SYSTEM_LANG_CODE,
-    )
+    c = TelegramClient(get_session_path(), api_id, api_hash)
     await c.start()
     try:
         yield c
@@ -297,7 +281,7 @@ async def fetch_history(
             inserted_count += db.insert_batch(batch)
 
         if min_id > 0:
-            repair_claim = db.take_empty_message_repair_ids(chat_id)
+            repair_claim = db.claim_empty_message_repairs(chat_id)
             if repair_claim:
                 try:
                     repair_messages = await client.get_messages(
