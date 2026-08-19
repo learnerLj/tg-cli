@@ -207,7 +207,7 @@ class MessageRepairClaim:
 - **验收标准**：C-DB-01、C-REPAIR-01、C-REPAIR-02。
 - **审查门槛**：独立最终代码 review，subject 为 `FULL_BASE_SHA..HEAD/working tree`。
 
-### [ ] S4 本地、真实数据与 fork main 验收
+### [x] S4 本地、真实数据与 fork main 验收
 
 - **结果**：完整验证通过；真实数据库先备份后迁移；唯一已安装 `tg` 来自本 fork 的精确 main SHA；fork `main` 与本地 SHA 一致且 CI 通过。
 - **依赖**：S3。
@@ -272,14 +272,14 @@ class MessageRepairClaim:
 
 - **Oracle**：在任何新代码打开真实库前确认无 writer，使用 SQLite backup API 备份并对 source/backup 做 `integrity_check`；记录迁移前后全 canonical row SHA-256、计数、ID、sequence、索引和 cursor；运行 `uv run pytest`、Ruff、`git diff --check`、构建检查和 `tg recent --chat "bc monitor" ...`；联合检查 `type -a tg`、`uv tool list --show-paths`、可执行 symlink、`direct_url.json`、module path、版本、本地 clean SHA 与远端 main SHA。
 - **通过条件**：备份先于迁移且一致；所有检查退出 0；真实 canonical 摘要与结构状态符合迁移映射；BC Monitor 最新富文本正文非空；PATH 只有一个 `tg`，安装来源为 clean local clone，版本 `0.6.0+learnerlj.1`，本地与 fork main SHA 相同。
-- **完成证据**：2026-08-19，备份 `/Users/mike/Library/Application Support/tg-cli/messages.db.backup-20260819-234606` 先于迁移生成；source/backup `integrity_check=ok`，迁移前后 35,677 行、ID `1..36411`、sequence `37111` 与 canonical SHA 一致；`bc monitor` live refresh 后最新 msg `57457` 正文可读。安装 provenance 待 fork main push 后验收。
+- **完成证据**：2026-08-19，备份 `/Users/mike/Library/Application Support/tg-cli/messages.db.backup-20260819-234606` 先于迁移生成；source/backup `integrity_check=ok`，迁移前后 35,677 行、ID `1..36411`、sequence `37111` 与 canonical SHA 一致；`bc monitor` live refresh 后最新 msg `57457` 正文可读。PATH 只有 `/Users/mike/.local/bin/tg`，唯一 uv tool 版本为 `0.6.0+learnerlj.1`，`direct_url.json` 指向 clean 的 `/Users/mike/projects/kabi-tg-cli`，安装时本地与远端 main 均为 `b0a8b1be367ea3ef490074161817c8afaf279518`。
 - **覆盖边界**：live 验收只覆盖当前账号可访问聊天。
 
 ### C-FINAL-02 fork main 与 CI 验收
 
 - **Oracle**：push 前检查 Actions permission 和远端 `ci.yml`；CI workflow 增加 `workflow_dispatch`。非 force push 后核对本地 SHA 与 `git ls-remote origin refs/heads/main`；若 workflow 未注册则显式 enable；对该 SHA 触发或等待 `ci.yml`，按 `headSha`、event 和 workflow name 精确选择 run 并等待完成。
 - **通过条件**：非 force fast-forward 后 SHA 一致；唯一用于验收的 run 的 `headSha` 等于目标 SHA，event 为该次 `push` 或 `workflow_dispatch`，所有 Python matrix 与 build jobs 成功，并记录 run URL。旧 run 不得作为证据。
-- **完成证据**：待执行。
+- **完成证据**：2026-08-19，普通 fast-forward push 将 fork main 从 `b54a14d` 更新到 `b0a8b1be367ea3ef490074161817c8afaf279518`；首次注册 workflow 后对同一 SHA 触发 `workflow_dispatch`，Python 3.10/3.12/3.14 与 build jobs 全部成功，run：`https://github.com/learnerLj/tg-cli/actions/runs/32272275358`。
 - **覆盖边界**：不发布制品，不修改 upstream。
 
 ## 9 迁移、回滚与受保护状态
